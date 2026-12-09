@@ -124,17 +124,19 @@ next weekly run merges it. Create the directory the first time, and install
 under a temporary name then rename, so an interrupted copy never replaces the
 previous snapshot with a partial one:
 
-    tmp=$(ssh dikarya.us mktemp /tmp/extra.parquet.XXXXXX) &&
-    scp backfill/extra.parquet "dikarya.us:$tmp" &&
-    ssh -t dikarya.us "set -e
-      d=/srv/inat-visualizer/data/backfill
-      sudo install -d -o inatviz -g inatviz -m 750 \$d
-      sudo install -o inatviz -g inatviz -m 644 $tmp \$d/.${tmp##*/}.new
-      sudo mv \$d/.${tmp##*/}.new \$d/extra.parquet
-      rm $tmp"
+    tmp=$(ssh dikarya.us mktemp /tmp/extra.parquet.XXXXXX) && {
+      scp backfill/extra.parquet "dikarya.us:$tmp" &&
+      ssh -t dikarya.us "set -e
+        d=/srv/inat-visualizer/data/backfill
+        sudo install -d -o inatviz -g inatviz -m 750 \$d
+        sudo install -o inatviz -g inatviz -m 644 $tmp \$d/.${tmp##*/}.new
+        sudo mv \$d/.${tmp##*/}.new \$d/extra.parquet"
+      ssh dikarya.us rm -f "$tmp"
+    }
 
-The `&&` chain publishes nothing unless the transfer succeeded, and each copy
-uses its own staging files, so two copies at once cannot swap snapshots.
+Nothing is published unless the transfer succeeded, and the staging file is
+removed either way. Copy from the one workstation that runs the backfill, one
+copy at a time: the last copy to finish is the snapshot the server merges.
 
 Once backfilled rows are merged, the site's iNaturalist links drop their
 license filter, so they show the same observations the graph counts.
