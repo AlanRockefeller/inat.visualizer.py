@@ -588,6 +588,23 @@ class DownloadTests(unittest.TestCase):
                         )
                 self.assertFalse(self.destination.exists())
 
+    def test_old_partial_is_emptied_before_the_new_release_is_noted(self) -> None:
+        self.part.write_bytes(b"bytes of release A")
+        seen = []
+
+        def on_start(identity):
+            seen.append(self.part.read_bytes())
+            raise update_database.UpdateError("stopped right after noting")
+
+        headers = {"Content-Length": "8", "Last-Modified": "B", "ETag": '"b"'}
+        with self.respond(FakeResponse(200, headers, b"B's file")):
+            with self.assertRaises(update_database.UpdateError):
+                update_database.download(
+                    "https://example.org/a.zip", self.destination, validator='"a"',
+                    on_start=on_start,
+                )
+        self.assertEqual(seen, [b""], "no A bytes remain when B is noted")
+
     def test_full_download_reports_the_release_it_delivered(self) -> None:
         headers = {"Content-Length": "8", "Last-Modified": "Sat, 05 Dec 2026", "ETag": '"b"'}
         with self.respond(FakeResponse(200, headers, b"new file")):

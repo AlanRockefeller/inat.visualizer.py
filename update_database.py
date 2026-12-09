@@ -180,12 +180,14 @@ def download(
                 "etag": response.headers.get("ETag"),
                 "size": total,
             }
-            if on_start is not None:
-                on_start(identity)
 
         last_report = 0.0
         since_space_check = SPACE_CHECK_INTERVAL_BYTES  # check before the first write
         with part.open(mode) as output:
+            # "wb" has emptied any older partial by now, so the new release is
+            # never noted beside bytes of a different one.
+            if identity is not None and on_start is not None:
+                on_start(identity)
             while chunk := response.read(COPY_BUFFER_BYTES):
                 if min_free_bytes and since_space_check >= SPACE_CHECK_INTERVAL_BYTES:
                     since_space_check = 0
