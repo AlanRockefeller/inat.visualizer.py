@@ -160,6 +160,43 @@ class DatabaseUpdaterTests(unittest.TestCase):
         self.assertTrue(damaged.exists())
 
 
+class ArchiveCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory)
+
+    def test_damaged_member_header_is_an_update_error(self) -> None:
+        archive = self.directory / "observations.zip"
+        write_zip(archive, "observations.csv", OBSERVATION_ROWS)
+        data = bytearray(archive.read_bytes())
+        data[0:4] = b"XXXX"  # local file header signature; central directory intact
+        archive.write_bytes(bytes(data))
+        with self.assertRaisesRegex(update_database.UpdateError, "Could not open observations.csv"):
+            update_database.require_member_columns(archive, "observations.csv", {"id"})
+
+    def test_min_free_gb_must_be_finite_and_nonnegative(self) -> None:
+        for bad in ("nan", "inf", "-1", "lots"):
+            with self.subTest(bad), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    update_database.main(["--min-free-gb", bad, "--output-dir", str(self.directory)])
+        self.assertEqual(update_database.free_gib("0"), 0.0)
+        self.assertEqual(update_database.free_gib("50"), 50.0)
+
+    def test_merge_budget_counts_the_backfilled_rows(self) -> None:
+        (self.directory / "observations.parquet").write_bytes(b"x" * 1000)
+        estimate = update_database.staged_bytes_estimate
+        self.assertEqual(
+            estimate(self.directory, observations=False, taxonomy=False, merge=True, extra_bytes=600),
+            1250 + 600,
+        )
+        # A rebuild without backfill stages only the export; the merge is a hard link.
+        self.assertEqual(estimate(self.directory, observations=True, taxonomy=False), 1250)
+        self.assertEqual(
+            estimate(self.directory, observations=True, taxonomy=False, merge=True, extra_bytes=600),
+            1250 + 1250 + 600,
+        )
+
+
 class FakeInaturalist:
     """Serves HEAD versions and downloads for the two archive URLs."""
 
@@ -182,9 +219,10 @@ class FakeInaturalist:
     def remote_version(self, url: str) -> dict[str, object]:
         return dict(self.releases[url])
 
-    def download(self, url, destination, *, validator=None, min_free_bytes=0) -> None:
+    def download(self, url, destination, *, validator=None, min_free_bytes=0):
         self.downloads.append(url)
         shutil.copyfile(self.files[url], destination)
+        return dict(self.releases[url])
 
 
 class UpdateRunTests(unittest.TestCase):
@@ -383,6 +421,34 @@ class ArchiveVersionTests(unittest.TestCase):
         self.assertFalse(self.archive.exists())
         self.assertEqual(self.part.stat().st_size, 700)
 
+    def test_legacy_state_note_stops_an_old_archive_being_adopted_by_size(self) -> None:
+        self.archive.write_bytes(b"x" * 1200)  # same size as the new release
+        legacy = {"last_modified": self.old["last_modified"]}
+        self.assertEqual(update_database.prepare_archive(self.archive, self.new, legacy), 1200)
+        self.assertFalse(self.archive.exists())
+
+    def test_unknown_size_reuses_only_a_complete_zip(self) -> None:
+        unknown = {**self.new, "size": None}
+        update_database.write_json(update_database.version_path(self.archive), unknown)
+        self.archive.write_bytes(b"PK\x03\x04 cut short")
+        self.assertIsNone(update_database.prepare_archive(self.archive, unknown))
+        self.assertFalse(self.archive.exists())
+
+        write_zip(self.archive, "observations.csv", OBSERVATION_ROWS)
+        self.assertEqual(update_database.prepare_archive(self.archive, unknown), 0)
+
+    def test_release_delivered_by_the_download_is_recorded(self) -> None:
+        with mock.patch.object(update_database, "download", return_value=dict(self.new)):
+            got = update_database.ensure_archive(self.archive, "https://example.org/a.zip", self.old)
+        self.assertEqual(got, self.new)
+        self.assertEqual(update_database.read_json(update_database.version_path(self.archive)), self.new)
+
+        anonymous = {"last_modified": None, "etag": None, "size": 1200}
+        with mock.patch.object(update_database, "download", return_value=anonymous):
+            got = update_database.ensure_archive(self.archive, "https://example.org/a.zip", self.old)
+        self.assertIsNone(got, "the GET could not confirm which release it was")
+        self.assertFalse(update_database.version_path(self.archive).exists())
+
     def test_same_release_needs_matching_last_modified_and_known_fields(self) -> None:
         self.assertTrue(update_database.same_release(dict(self.new), self.new))
         self.assertTrue(
@@ -433,15 +499,40 @@ class DownloadTests(unittest.TestCase):
 
     def test_download_stops_when_free_space_runs_low(self) -> None:
         body = b"0123456789" * 10
+        roomy = DiskUsage(1000, 0, 1000)
         low = DiskUsage(1000, 990, 10)
         with self.respond(FakeResponse(200, {"Content-Length": "100"}, body)), \
-                mock.patch("update_database.shutil.disk_usage", return_value=low):
+                mock.patch("update_database.shutil.disk_usage", side_effect=[roomy, low]):
             with self.assertRaisesRegex(update_database.UpdateError, "Stopped downloading"):
                 update_database.download(
                     "https://example.org/a.zip", self.destination, min_free_bytes=50
                 )
         self.assertFalse(self.destination.exists())
         self.assertEqual(self.part.read_bytes(), body[:20], "kept for resuming")
+
+    def test_download_stops_before_a_stretch_that_would_cross_the_reserve(self) -> None:
+        # 60 free, 50 reserved: the next 20-byte stretch plus a chunk would cross it.
+        with self.respond(FakeResponse(200, {"Content-Length": "100"}, b"x" * 100)), \
+                mock.patch("update_database.shutil.disk_usage",
+                           return_value=DiskUsage(1000, 940, 60)):
+            with self.assertRaisesRegex(update_database.UpdateError, "Stopped downloading"):
+                update_database.download(
+                    "https://example.org/a.zip", self.destination, min_free_bytes=50
+                )
+        self.assertEqual(self.part.read_bytes(), b"")
+
+    def test_unknown_length_download_must_be_a_complete_zip(self) -> None:
+        with self.respond(FakeResponse(200, {}, b"PK\x03\x04 cut short")):
+            with self.assertRaisesRegex(update_database.UpdateError, "without a complete ZIP"):
+                update_database.download("https://example.org/a.zip", self.destination)
+        self.assertFalse(self.destination.exists())
+        self.assertTrue(self.part.exists())
+
+    def test_full_download_reports_the_release_it_delivered(self) -> None:
+        headers = {"Content-Length": "8", "Last-Modified": "Sat, 05 Dec 2026", "ETag": '"b"'}
+        with self.respond(FakeResponse(200, headers, b"new file")):
+            got = update_database.download("https://example.org/a.zip", self.destination)
+        self.assertEqual(got, {"last_modified": "Sat, 05 Dec 2026", "etag": '"b"', "size": 8})
 
     def test_connection_closed_early_keeps_a_resumable_partial(self) -> None:
         body = b"0123456789" * 5

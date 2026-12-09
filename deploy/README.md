@@ -113,8 +113,12 @@ deleted on iNaturalist stay counted: the API only lists deletions to their
 owners. Only one backfill or update can use the store at a time.
 
 Run the backfill on a workstation, not on dikarya.us, whose API allowance
-dikarya and the label maker need. The server only merges: copy the store's
-compacted `extra.parquet` (each `backfill_observations.py` run writes it) to
+dikarya and the label maker need. The server only merges. A backfill run
+appends to `parts/`; fold those into `extra.parquet` first, then copy that file:
+
+    python backfill_observations.py --compact
+
+Copy the store's `extra.parquet` to
 `/srv/inat-visualizer/data/backfill/extra.parquet`, owned by `inatviz`, and the
 next weekly run merges it.
 

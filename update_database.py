@@ -29,6 +29,7 @@ import argparse
 import contextlib
 import csv
 import json
+import math
 import os
 import shutil
 import sys
@@ -121,14 +122,17 @@ def download(
     *,
     validator: str | None = None,
     min_free_bytes: int = 0,
-) -> None:
+) -> dict[str, object] | None:
     """Download *url* with a resumable .part file, then rename it atomically.
 
     *validator* (an ETag or Last-Modified value) is sent as If-Range when
     resuming, so a file that changed since the partial download began comes
-    back whole instead of being spliced onto the old bytes. Every
-    SPACE_CHECK_INTERVAL_BYTES the download stops, keeping the partial file for
-    next time, if the filesystem is down to *min_free_bytes* free.
+    back whole instead of being spliced onto the old bytes. Before each
+    SPACE_CHECK_INTERVAL_BYTES stretch the download stops, keeping the partial
+    file for next time, unless that stretch fits above *min_free_bytes*.
+
+    Returns the identity (Last-Modified, ETag, size) of the file a full GET
+    delivered, or None when the bytes were resumed or the server said nothing.
     """
     part = destination.with_name(destination.name + ".part")
     existing = part.stat().st_size if part.exists() else 0
@@ -148,7 +152,7 @@ def download(
         total = _content_range_total(error.headers.get("Content-Range"))
         if error.code == 416 and total == existing:
             os.replace(part, destination)
-            return
+            return None
         raise UpdateError(f"Download failed for {url}: {error}") from error
     except OSError as error:
         raise UpdateError(f"Download failed for {url}: {error}") from error
@@ -164,24 +168,32 @@ def download(
             downloaded = 0
             length = response.headers.get("Content-Length")
             total = int(length) if length and length.isdigit() else None
+        identity = None
+        if not resumed:
+            identity = {
+                "last_modified": response.headers.get("Last-Modified"),
+                "etag": response.headers.get("ETag"),
+                "size": total,
+            }
 
         last_report = 0.0
-        since_space_check = 0
+        since_space_check = SPACE_CHECK_INTERVAL_BYTES  # check before the first write
         with part.open(mode) as output:
             while chunk := response.read(COPY_BUFFER_BYTES):
-                output.write(chunk)
-                downloaded += len(chunk)
-                since_space_check += len(chunk)
                 if min_free_bytes and since_space_check >= SPACE_CHECK_INTERVAL_BYTES:
                     since_space_check = 0
                     free = shutil.disk_usage(part.parent).free
-                    if free < min_free_bytes:
+                    # Room for everything written before the next check.
+                    if free - SPACE_CHECK_INTERVAL_BYTES - len(chunk) < min_free_bytes:
                         raise UpdateError(
                             f"Stopped downloading {destination.name}: {part.parent} "
                             f"is down to {human_size(free)} free, below the "
                             f"{human_size(min_free_bytes)} this update must leave. "
                             "The partial download is kept and resumes next time."
                         )
+                output.write(chunk)
+                downloaded += len(chunk)
+                since_space_check += len(chunk)
                 now = time.monotonic()
                 if now - last_report >= 2:
                     if total:
@@ -199,8 +211,16 @@ def download(
             f"Download of {destination.name} ended at {human_size(downloaded)} of "
             f"{human_size(total)}. The partial download is kept and resumes next time."
         )
+    if total is None and not zipfile.is_zipfile(part):
+        # No length to check against: a ZIP whose end (its central directory)
+        # is missing was cut short.
+        raise UpdateError(
+            f"Download of {destination.name} ended at {human_size(downloaded)} without "
+            "a complete ZIP. The partial download is kept and resumes next time."
+        )
     os.replace(part, destination)
     status(f"Downloaded {destination.name} ({human_size(destination.stat().st_size)}).")
+    return identity
 
 
 def ensure_archive(
@@ -209,25 +229,40 @@ def ensure_archive(
     version: dict[str, object] | None = None,
     *,
     min_free_bytes: int = 0,
-) -> None:
-    """Download an archive unless it is already here.
+) -> dict[str, object] | None:
+    """Download an archive unless it is already here; return its release.
 
     Call prepare_archive() first: it removes copies of an older release, so an
-    archive still present here is the one to build from.
+    archive still present here is the one to build from. If iNaturalist
+    replaced the file between the HEAD request and the download, the release
+    the GET delivered is recorded instead, or None if the GET did not say.
+    (A partial download is resumed only with If-Range, so it cannot be spliced
+    onto a different release whatever its note says.)
     """
     if path.exists():
         status(f"Using existing archive {path} ({human_size(path.stat().st_size)}).")
-        return
+        return version
     path.parent.mkdir(parents=True, exist_ok=True)
     if version:
         # Note the release first, so a partial download is resumed only for it.
         write_json(version_path(path), version)
-    download(
+    delivered = download(
         url,
         path,
         validator=range_validator(version) if version else None,
         min_free_bytes=min_free_bytes,
     )
+    if delivered is not None and not same_release(version, delivered):
+        if delivered.get("last_modified"):
+            status(f"{path.name} changed since it was checked; recording the release downloaded.")
+            version = delivered
+        else:
+            version = None
+        if version:
+            write_json(version_path(path), version)
+        else:
+            version_path(path).unlink(missing_ok=True)
+    return version
 
 
 def remote_version(url: str) -> dict[str, object]:
@@ -295,25 +330,33 @@ def write_json(path: Path, value: dict[str, object]) -> None:
     os.replace(temporary, path)
 
 
-def prepare_archive(archive: Path, remote: dict[str, object]) -> int | None:
+def prepare_archive(
+    archive: Path,
+    remote: dict[str, object],
+    legacy: dict[str, object] | None = None,
+) -> int | None:
     """Keep only local copies of the current release; return bytes left to fetch.
 
     A complete archive from this release (an earlier run that failed after
     downloading, or --keep-archives) is reused. So is a partial download, which
     resumes. Copies of an older release are deleted. A complete archive with no
     note of its release (fetched separately, e.g. with wget) is adopted if its
-    size matches the published file. Returns None when the size is unknown.
+    size matches the published file, unless *legacy* (the release an older
+    updater recorded in its state) identifies it. Returns None when the size is
+    unknown.
     """
     note = version_path(archive)
     part = archive.with_name(archive.name + ".part")
-    recorded = read_json(note)
+    recorded = read_json(note) or legacy
     size = remote.get("size")
     if archive.exists():
         have = archive.stat().st_size
-        if same_release(recorded, remote) and (not isinstance(size, int) or have == size):
+        if same_release(recorded, remote) and (
+            have == size if isinstance(size, int) else zipfile.is_zipfile(archive)
+        ):
             status(f"Reusing {archive.name}, already downloaded from this release.")
             return 0
-        if same_release(recorded, remote) and have < size:
+        if same_release(recorded, remote) and isinstance(size, int) and have < size:
             # Cut short (e.g. by an older updater that did not check length).
             status(f"Resuming {archive.name}: it is shorter than the published file.")
             os.replace(archive, part)
@@ -379,7 +422,13 @@ def open_member(
         ) from error
     with archive:
         member = find_member(archive, basename)
-        with archive.open(member) as stream:
+        try:
+            stream = archive.open(member)
+        except (OSError, zipfile.BadZipFile) as error:
+            raise UpdateError(
+                f"Could not open {basename} in {archive_path.name}: {error}"
+            ) from error
+        with stream:
             yield member, stream
 
 
@@ -871,6 +920,7 @@ def plan_source(
     built: dict[str, object] | None,
     have_build: bool,
     force: bool,
+    legacy_archive: dict[str, object] | None = None,
 ) -> tuple[bool, dict[str, object] | None, int | None]:
     """Decide whether one database must be rebuilt from iNaturalist's archive.
 
@@ -894,7 +944,18 @@ def plan_source(
     else:
         reason = "no database yet"
     status(f"{label}: rebuilding ({reason}).")
-    return True, remote, prepare_archive(archive, remote)
+    return True, remote, prepare_archive(archive, remote, legacy_archive)
+
+
+def free_gib(value: str) -> float:
+    """argparse type for --min-free-gb: a finite, nonnegative number."""
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, not {value!r}")
+    return number
 
 
 def same_filesystem(first: Path, second: Path) -> bool:
@@ -924,14 +985,20 @@ def require_space(
 
 
 def staged_bytes_estimate(
-    output_directory: Path, *, observations: bool, taxonomy: bool, merge: bool = False
+    output_directory: Path,
+    *,
+    observations: bool,
+    taxonomy: bool,
+    merge: bool = False,
+    extra_bytes: int = 0,
 ) -> int:
     """Room the new Parquet files need beside the installed ones.
 
-    A rebuilt observations database is staged as the export build and, when
-    backfilled rows are merged, again as observations.parquet. A *merge* without
-    a rebuild stages only the merged copy. Allow a quarter for growth over the
-    installed size, or 4 GiB for a first build.
+    A rebuilt observations database is staged as the export build. When
+    backfilled rows are merged, observations.parquet is written again as the
+    export plus *extra_bytes* of backfilled rows (without a merge it is a hard
+    link to the export build). Allow a quarter for growth over the installed
+    size, or 4 GiB for a first build.
     """
     needed = 0
     if observations or merge:
@@ -946,8 +1013,11 @@ def staged_bytes_estimate(
             ),
             default=0,
         )
-        copies = 2 if observations else 1
-        needed += copies * (installed * 5 // 4 if installed else 4 * 1024**3)
+        export = installed * 5 // 4 if installed else 4 * 1024**3
+        if observations:
+            needed += export
+        if merge:
+            needed += export + extra_bytes
     if taxonomy:
         installed_taxonomy = output_directory / "taxonomy.parquet"
         size = installed_taxonomy.stat().st_size if installed_taxonomy.exists() else 0
@@ -1038,7 +1108,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--min-free-gb",
-        type=float,
+        type=free_gib,
         default=DEFAULT_MIN_FREE_GB,
         help="do not start, and stop downloading, if the work directory's "
         "filesystem would be left with less than this many GiB free "
@@ -1111,6 +1181,14 @@ def main(argv: list[str] | None = None) -> int:
             have_build=(output_directory / GBIF_BASE_NAME).exists()
             or (output_directory / "observations.parquet").exists(),
             force=args.force,
+            # The old updater kept the archive in the output directory and noted
+            # its release in the state rather than beside it.
+            legacy_archive=(
+                {"last_modified": state["archive_last_modified"]}
+                if isinstance(state.get("archive_last_modified"), str)
+                and observation_archive == output_directory / OBSERVATIONS_ARCHIVE_NAME
+                else None
+            ),
         )
         rebuild_taxonomy, taxonomy_version, taxonomy_bytes = plan_source(
             "Taxonomy",
@@ -1130,6 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
             observations=rebuild_observations,
             taxonomy=rebuild_taxonomy,
             merge=merge,
+            extra_bytes=backfill_extra.stat().st_size if backfill_extra.exists() else 0,
         )
         if rebuild or merge:
             if observation_bytes is None or taxonomy_bytes is None:
@@ -1165,14 +1244,14 @@ def main(argv: list[str] | None = None) -> int:
                 status(f"Backfill store holds {store.compact():,} observations.")
         if rebuild:
             if rebuild_observations and args.observations_archive is None:
-                ensure_archive(
+                observation_version = ensure_archive(
                     observation_archive,
                     OBSERVATIONS_URL,
                     observation_version,
                     min_free_bytes=min_free_bytes,
                 )
             if rebuild_taxonomy and args.taxonomy_archive is None:
-                ensure_archive(
+                taxonomy_version = ensure_archive(
                     taxonomy_archive,
                     TAXONOMY_URL,
                     taxonomy_version,
