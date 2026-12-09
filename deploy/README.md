@@ -133,8 +133,8 @@ previous snapshot with a partial one:
       ssh -t dikarya.us "set -e
         d=/srv/inat-visualizer/data/backfill
         sudo install -d -o inatviz -g inatviz -m 750 \$d
-        sudo install -o inatviz -g inatviz -m 644 $tmp \$d/.${tmp##*/}.new
-        sudo mv \$d/.${tmp##*/}.new \$d/extra.parquet"
+        sudo install -o inatviz -g inatviz -m 644 $tmp \$d/.extra.parquet.new
+        sudo mv \$d/.extra.parquet.new \$d/extra.parquet"
     )
 
 Nothing is published unless the transfer succeeded, the staging file is
