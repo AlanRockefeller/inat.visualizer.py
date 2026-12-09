@@ -254,6 +254,42 @@ class UpdateRunTests(unittest.TestCase):
         self.assertEqual(self.run_update(), (0, ""))
         self.assertEqual(len(self.inat.downloads), 2)
 
+    def test_legacy_observation_version_survives_a_taxonomy_only_rebuild(self) -> None:
+        self.assertEqual(self.run_update(), (0, ""))
+        state_path = self.output / update_database.STATE_NAME
+        state = json.loads(state_path.read_text())
+        # State as the old updater wrote it: no taxonomy_source at all.
+        state_path.write_text(
+            json.dumps({"gbif_last_modified": state["observations_source"]["last_modified"]})
+        )
+
+        self.assertEqual(self.run_update(), (0, ""))
+        self.assertEqual(self.inat.downloads[2:], [update_database.TAXONOMY_URL])
+        state = json.loads(state_path.read_text())
+        self.assertNotIn("gbif_last_modified", state)
+        self.assertEqual(state["observations_source"]["last_modified"], "Thu, 12 Nov 2026")
+
+        self.assertEqual(self.run_update(), (0, ""))
+        self.assertEqual(len(self.inat.downloads), 3, "the unchanged export is not fetched again")
+
+    def test_backfill_merge_needs_free_space_even_without_a_rebuild(self) -> None:
+        self.assertEqual(self.run_update(), (0, ""))
+        backfill = self.output / "backfill"
+        backfill.mkdir()
+        (backfill / "extra.parquet").touch()
+        installed = self.mtime("observations.parquet")
+
+        self.disk.stop()
+        tight = DiskUsage(10**12, 10**12 - 5 * 1024**3, 5 * 1024**3)
+        with mock.patch("update_database.shutil.disk_usage", return_value=tight):
+            code, errors = self.run_update()
+        self.disk.start()
+
+        self.assertEqual(code, 1)
+        self.assertIn("Not starting", errors)
+        self.assertEqual(len(self.inat.downloads), 2, "nothing was republished")
+        self.assertEqual(self.mtime("observations.parquet"), installed)
+
     def test_archive_from_a_failed_build_is_reused_not_downloaded_again(self) -> None:
         with mock.patch.object(
             update_database,

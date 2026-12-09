@@ -906,16 +906,17 @@ def require_space(directory: Path, needed: int, keep_free: int) -> None:
 
 
 def staged_bytes_estimate(
-    output_directory: Path, *, observations: bool, taxonomy: bool
+    output_directory: Path, *, observations: bool, taxonomy: bool, merge: bool = False
 ) -> int:
     """Room the new Parquet files need beside the installed ones.
 
     A rebuilt observations database is staged as the export build and, when
-    backfilled rows are merged, again as observations.parquet. Allow a quarter
-    for growth over the installed size, or 4 GiB for a first build.
+    backfilled rows are merged, again as observations.parquet. A *merge* without
+    a rebuild stages only the merged copy. Allow a quarter for growth over the
+    installed size, or 4 GiB for a first build.
     """
     needed = 0
-    if observations:
+    if observations or merge:
         installed = max(
             (
                 path.stat().st_size
@@ -927,7 +928,8 @@ def staged_bytes_estimate(
             ),
             default=0,
         )
-        needed += 2 * (installed * 5 // 4 if installed else 4 * 1024**3)
+        copies = 2 if observations else 1
+        needed += copies * (installed * 5 // 4 if installed else 4 * 1024**3)
     if taxonomy:
         installed_taxonomy = output_directory / "taxonomy.parquet"
         size = installed_taxonomy.stat().st_size if installed_taxonomy.exists() else 0
@@ -1098,7 +1100,10 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
         )
         rebuild = rebuild_observations or rebuild_taxonomy
-        if rebuild:
+        # Backfilled rows are merged into a full new copy of observations.parquet
+        # even when neither archive changed, so that needs room too.
+        merge = backfill_extra.exists() or (backfill_dir / "state.json").exists()
+        if rebuild or merge:
             if observation_bytes is None or taxonomy_bytes is None:
                 status("A download's size is unknown; it checks free space as it goes.")
             check_free_space(
@@ -1109,6 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
                     output_directory,
                     observations=rebuild_observations,
                     taxonomy=rebuild_taxonomy,
+                    merge=merge,
                 ),
                 min_free_bytes=min_free_bytes,
             )
@@ -1158,12 +1164,14 @@ def main(argv: list[str] | None = None) -> int:
                 work_directory=work_directory,
             )
             # Record what was built. A given archive that is not iNaturalist's
-            # current file has no known release, so the next run rebuilds.
+            # current file has no known release, so the next run rebuilds. An
+            # unchanged source records the release it matched, which also
+            # carries a legacy gbif_last_modified over before it is dropped.
             for rebuilt, key, version in (
                 (rebuild_observations, "observations_source", observation_version),
                 (rebuild_taxonomy, "taxonomy_source", taxonomy_version),
             ):
-                if rebuilt and version:
+                if version:
                     state[key] = version
                 elif rebuilt:
                     state.pop(key, None)
