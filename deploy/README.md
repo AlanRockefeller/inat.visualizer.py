@@ -49,6 +49,14 @@ script pulls, installs dependencies, installs any changed files from `deploy/`
 (table above), tests and reloads nginx, restarts the service, and smoke-tests
 the public URL. If nginx rejects a changed vhost, the previous file is put back.
 
+`deploy.sh` never enables a timer, so one left disabled stays disabled. A server
+set up before the updater streamed its CSVs (when `setup.sh` left the timer
+off for lack of disk) needs the weekly rebuild switched on once, after checking
+that `/data` is mounted and has room (about 30 GB plus the 50 GiB reserve):
+
+    mountpoint /data && df -h /data
+    sudo systemctl enable --now inat-visualizer-update.timer
+
 ## Database updates
 
 The server rebuilds the export itself. `inat-visualizer-update.timer` runs

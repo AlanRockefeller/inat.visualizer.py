@@ -194,6 +194,11 @@ def download(
                         status(f"  {destination.name}: {human_size(downloaded)}")
                     last_report = now
 
+    if total is not None and downloaded != total:
+        raise UpdateError(
+            f"Download of {destination.name} ended at {human_size(downloaded)} of "
+            f"{human_size(total)}. The partial download is kept and resumes next time."
+        )
     os.replace(part, destination)
     status(f"Downloaded {destination.name} ({human_size(destination.stat().st_size)}).")
 
@@ -302,20 +307,26 @@ def prepare_archive(archive: Path, remote: dict[str, object]) -> int | None:
     note = version_path(archive)
     part = archive.with_name(archive.name + ".part")
     recorded = read_json(note)
+    size = remote.get("size")
     if archive.exists():
-        if same_release(recorded, remote):
+        have = archive.stat().st_size
+        if same_release(recorded, remote) and (not isinstance(size, int) or have == size):
             status(f"Reusing {archive.name}, already downloaded from this release.")
             return 0
+        if same_release(recorded, remote) and have < size:
+            # Cut short (e.g. by an older updater that did not check length).
+            status(f"Resuming {archive.name}: it is shorter than the published file.")
+            os.replace(archive, part)
+            return size - have
         if recorded is None and archive.stat().st_size == remote.get("size"):
             status(f"Using {archive.name} found in {archive.parent}: it matches the published size.")
             write_json(note, remote)
             return 0
-        status(f"Removing {archive.name}: it is from an older release.")
+        status(f"Removing {archive.name}: it is not a copy of the current release.")
         archive.unlink()
     if part.exists() and not same_release(recorded, remote):
         status(f"Discarding a partial download of an older {archive.name}.")
         part.unlink()
-    size = remote.get("size")
     if not isinstance(size, int):
         return None
     return max(size - (part.stat().st_size if part.exists() else 0), 0)
@@ -890,14 +901,21 @@ def same_filesystem(first: Path, second: Path) -> bool:
     return first.stat().st_dev == second.stat().st_dev
 
 
-def require_space(directory: Path, needed: int, keep_free: int) -> None:
-    """Refuse to start unless *needed* bytes fit in *directory* with *keep_free* left."""
+def require_space(
+    directory: Path, needed: int, keep_free: int, *, downloaded: bool = False
+) -> None:
+    """Refuse to go on unless *needed* bytes fit in *directory* with *keep_free* left."""
     free = shutil.disk_usage(directory).free
     if free - needed < keep_free:
         raise UpdateError(
-            f"Not starting: {directory} has {human_size(free)} free. The update "
-            f"needs about {human_size(needed)} there and must leave "
-            f"{human_size(keep_free)} free. Nothing was downloaded."
+            f"{'Not building' if downloaded else 'Not starting'}: {directory} has "
+            f"{human_size(free)} free. The update needs about {human_size(needed)} "
+            f"there and must leave {human_size(keep_free)} free. "
+            + (
+                "The downloaded archives are kept for the next run."
+                if downloaded
+                else "Nothing was downloaded."
+            )
         )
     status(
         f"Space in {directory}: {human_size(free)} free; the update needs about "
@@ -944,6 +962,7 @@ def check_free_space(
     download_bytes: int,
     staged_bytes: int,
     min_free_bytes: int,
+    downloaded: bool = False,
 ) -> None:
     """Check both filesystems before an update downloads or builds anything.
 
@@ -957,10 +976,13 @@ def check_free_space(
             work_directory,
             work_needed + staged_bytes,
             max(min_free_bytes, OUTPUT_RESERVE_BYTES),
+            downloaded=downloaded,
         )
     else:
-        require_space(work_directory, work_needed, min_free_bytes)
-        require_space(output_directory, staged_bytes, OUTPUT_RESERVE_BYTES)
+        require_space(work_directory, work_needed, min_free_bytes, downloaded=downloaded)
+        require_space(
+            output_directory, staged_bytes, OUTPUT_RESERVE_BYTES, downloaded=downloaded
+        )
 
 
 def upload(output_directory: Path, host: str) -> None:
@@ -1103,6 +1125,12 @@ def main(argv: list[str] | None = None) -> int:
         # Backfilled rows are merged into a full new copy of observations.parquet
         # even when neither archive changed, so that needs room too.
         merge = backfill_extra.exists() or (backfill_dir / "state.json").exists()
+        staged = staged_bytes_estimate(
+            output_directory,
+            observations=rebuild_observations,
+            taxonomy=rebuild_taxonomy,
+            merge=merge,
+        )
         if rebuild or merge:
             if observation_bytes is None or taxonomy_bytes is None:
                 status("A download's size is unknown; it checks free space as it goes.")
@@ -1110,12 +1138,7 @@ def main(argv: list[str] | None = None) -> int:
                 work_directory,
                 output_directory,
                 download_bytes=(observation_bytes or 0) + (taxonomy_bytes or 0),
-                staged_bytes=staged_bytes_estimate(
-                    output_directory,
-                    observations=rebuild_observations,
-                    taxonomy=rebuild_taxonomy,
-                    merge=merge,
-                ),
+                staged_bytes=staged,
                 min_free_bytes=min_free_bytes,
             )
         # 2. Fetch backfill observations first, so one merge covers both.
@@ -1155,6 +1178,16 @@ def main(argv: list[str] | None = None) -> int:
                     taxonomy_version,
                     min_free_bytes=min_free_bytes,
                 )
+            # The downloads are on disk now; a size HEAD did not report was not
+            # budgeted beforehand, so check the build's own needs again.
+            check_free_space(
+                work_directory,
+                output_directory,
+                download_bytes=0,
+                staged_bytes=staged,
+                min_free_bytes=min_free_bytes,
+                downloaded=True,
+            )
             update_databases(
                 observation_archive if rebuild_observations else None,
                 taxonomy_archive if rebuild_taxonomy else None,

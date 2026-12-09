@@ -319,6 +319,26 @@ class UpdateRunTests(unittest.TestCase):
         self.assertFalse((self.output / "observations.parquet").exists())
 
 
+    def test_space_is_checked_again_after_a_download_of_unknown_size(self) -> None:
+        self.inat.releases[update_database.OBSERVATIONS_URL]["size"] = None
+        self.disk.stop()
+        tight = DiskUsage(10**12, 10**12 - 30 * 1024**3, 30 * 1024**3)
+
+        def disk_usage(path):
+            # Plenty before the download; then the archive has used it up.
+            return tight if self.inat.downloads else PLENTY
+
+        with mock.patch("update_database.shutil.disk_usage", side_effect=disk_usage):
+            code, errors = self.run_update("--min-free-gb", "50")
+        self.disk.start()
+
+        self.assertEqual(code, 1)
+        self.assertIn("Not building", errors)
+        self.assertIn("kept for the next run", errors)
+        self.assertTrue((self.work / update_database.OBSERVATIONS_ARCHIVE_NAME).exists())
+        self.assertFalse((self.output / "observations.parquet").exists())
+
+
 class ArchiveVersionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = Path(tempfile.mkdtemp())
@@ -354,6 +374,14 @@ class ArchiveVersionTests(unittest.TestCase):
         update_database.version_path(self.archive).unlink()
         self.assertEqual(update_database.prepare_archive(self.archive, self.new), 1200)
         self.assertFalse(self.archive.exists())
+
+    def test_short_archive_of_the_current_release_resumes_instead_of_being_reused(self) -> None:
+        self.archive.write_bytes(b"x" * 700)
+        update_database.write_json(update_database.version_path(self.archive), self.new)
+
+        self.assertEqual(update_database.prepare_archive(self.archive, self.new), 500)
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(self.part.stat().st_size, 700)
 
     def test_same_release_needs_matching_last_modified_and_known_fields(self) -> None:
         self.assertTrue(update_database.same_release(dict(self.new), self.new))
@@ -414,6 +442,14 @@ class DownloadTests(unittest.TestCase):
                 )
         self.assertFalse(self.destination.exists())
         self.assertEqual(self.part.read_bytes(), body[:20], "kept for resuming")
+
+    def test_connection_closed_early_keeps_a_resumable_partial(self) -> None:
+        body = b"0123456789" * 5
+        with self.respond(FakeResponse(200, {"Content-Length": "100"}, body)):
+            with self.assertRaisesRegex(update_database.UpdateError, "ended at"):
+                update_database.download("https://example.org/a.zip", self.destination)
+        self.assertFalse(self.destination.exists(), "never installed as complete")
+        self.assertEqual(self.part.read_bytes(), body)
 
     def test_resume_asks_for_the_rest_only_if_the_file_is_unchanged(self) -> None:
         self.part.write_bytes(b"0123456789")

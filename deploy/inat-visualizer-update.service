@@ -16,8 +16,11 @@
 Description=Update iNaturalist Seasonal Visualizer database
 After=network-online.target
 Wants=network-online.target
-# Never fall back to a directory on / if /data is not mounted.
+# Never fall back to a directory on / if /data is not mounted:
+# RequiresMountsFor waits for the mount, AssertPathIsMountPoint fails the run
+# (visibly, unlike a Condition) when /data is just a directory on /.
 RequiresMountsFor=/data/inat-visualizer
+AssertPathIsMountPoint=/data
 
 [Service]
 Type=oneshot
