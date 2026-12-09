@@ -15,6 +15,23 @@ All notable changes to the iNaturalist Seasonal Visualizer are documented here.
 - A GitHub Actions workflow now runs the test suite on every push and pull
   request.
 
+### Changed
+
+- **The database updater no longer extracts the CSVs.** It reads
+  `observations.csv` and `taxa.csv` straight out of the ZIP archives, so a
+  rebuild needs room for the ~30 GB archive instead of the 100+ GB CSV inside
+  it. `--work-dir` puts the archives and DuckDB's temporary files on another
+  disk. The updater will not start, and stops downloading, if that disk would
+  be left with less than `--min-free-gb` free (default 10 GiB).
+- **The updater downloads only what iNaturalist has republished.** The
+  observation and taxonomy archives are each checked with a HEAD request and
+  rebuilt only when they changed. A download interrupted or kept by a failed
+  run is resumed or reused, and a partial download of an older release is
+  discarded instead of being resumed onto the new one.
+- **dikarya.us rebuilds the database itself.** The weekly timer is enabled. It
+  keeps the archives on `/data`, leaves at least 50 GiB free there and never
+  calls the iNaturalist API from the server.
+
 ### Fixed
 
 - **Saving settings no longer breaks the next launch.** Coordinates saved as

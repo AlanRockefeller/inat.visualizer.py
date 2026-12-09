@@ -16,7 +16,7 @@ browser ──https──> nginx ─┬─ /        → uvicorn 127.0.0.1:8765 (
 |---|---|
 | `deploy/inat-visualizer.service` | `/etc/systemd/system/inat-visualizer.service` |
 | `deploy/inat-visualizer-update.service` | `/etc/systemd/system/inat-visualizer-update.service` |
-| `deploy/inat-visualizer-update.timer` | `/etc/systemd/system/inat-visualizer-update.timer` (not enabled) |
+| `deploy/inat-visualizer-update.timer` | `/etc/systemd/system/inat-visualizer-update.timer` (enabled by `setup.sh`) |
 | `deploy/nginx-visualizer.conf` | `/etc/nginx/sites-enabled/visualizer.dikarya.us.conf` |
 
 The server's `nginx.conf` includes `sites-enabled/*` but not `conf.d/`, so the
@@ -49,26 +49,46 @@ script pulls, installs dependencies, installs any changed files from `deploy/`
 (table above), tests and reloads nginx, restarts the service, and smoke-tests
 the public URL. If nginx rejects a changed vhost, the previous file is put back.
 
+`deploy.sh` never enables a timer, so one left disabled stays disabled. A server
+set up before the updater streamed its CSVs (when `setup.sh` left the timer
+off for lack of disk) needs the weekly rebuild switched on once, after checking
+that `/data` is mounted and has room (about 30 GB plus the 50 GiB reserve):
+
+    mountpoint /data && df -h /data
+    sudo systemctl enable --now inat-visualizer-update.timer
+
 ## Database updates
 
-The data is built on a workstation and copied to the server, because the
-server's disk cannot hold iNaturalist's ~30 GB export while it is processed.
-`inat-visualizer-update.timer` (a server-side rebuild) stays disabled on
-dikarya.us. One command does the whole update:
+The server rebuilds the export itself. `inat-visualizer-update.timer` runs
+`update_database.py` every Sunday at 04:30 (plus up to an hour):
+
+1. It sends a HEAD request for each of iNaturalist's two archives and stops
+   there if neither has changed since the last build. Each database is rebuilt
+   only when its own archive changed (`--force` rebuilds anyway).
+2. A changed archive is downloaded to `/data/inat-visualizer` (the observation
+   archive is about 30 GB) and its CSV is read straight out of the ZIP; nothing
+   is extracted. A download that was interrupted, or that a failed run left
+   behind, is resumed or reused on the next run.
+3. It will not start, and stops downloading, if `/data` would be left with less
+   than 50 GiB free (`--min-free-gb`), because `/data` also holds the MO image
+   archive. If `/data` is not mounted the unit does not run at all.
+4. It merges any backfilled observations (below) into `observations.parquet`,
+   the export winning for any observation in both. The new files are swapped
+   in atomically and the web service notices them by themselves.
+
+The server never calls the iNaturalist API (`--no-fetch`): dikarya and the
+label maker use the same API allowance. Run an update by hand and follow it
+with:
 
 ```bash
-python update_database.py --upload dikarya.us
+sudo systemctl start inat-visualizer-update
+journalctl -fu inat-visualizer-update
 ```
 
-1. It rebuilds from the GBIF export only when iNaturalist has published a new
-   one since the last build (`--force` rebuilds anyway).
-2. If `backfill/` exists, it fetches the research-grade observations the export
-   leaves out (see below), up to the day's API budget.
-3. It merges the two into `observations.parquet`, the export winning for any
-   observation in both.
-4. `--upload` copies both Parquet files to the server and swaps them in (sudo
-   asks for your password once). Taxonomy goes first, then observations; each
-   swap is atomic and the server clears its caches when the files change.
+On a workstation, `python update_database.py` does the same, and
+`--upload HOST` copies the result to a server that does not rebuild for itself.
+Do not use `--upload` against dikarya.us: its next rebuild would replace the
+uploaded files.
 
 ### Observations without an open license
 
@@ -91,6 +111,36 @@ million observations a week, so about 18,000 requests: two days of budget). It d
 to a license the export carries, since the export counts them. Observations
 deleted on iNaturalist stay counted: the API only lists deletions to their
 owners. Only one backfill or update can use the store at a time.
+
+Run the backfill on a workstation, not on dikarya.us, whose API allowance
+dikarya and the label maker need. The server only merges. A backfill run
+appends to `parts/`; fold those into `extra.parquet` first, then copy that file:
+
+    python backfill_observations.py --compact
+
+Copy the store's `extra.parquet` to
+`/srv/inat-visualizer/data/backfill/extra.parquet`, owned by `inatviz`, and the
+next weekly run merges it. Create the directory the first time, and install
+under a temporary name then rename, so an interrupted copy never replaces the
+previous snapshot with a partial one:
+
+    (
+      set -e
+      tmp=$(ssh dikarya.us mktemp /tmp/extra.parquet.XXXXXX)
+      trap 'ssh dikarya.us rm -f "$tmp"' EXIT
+      trap 'exit 130' INT TERM HUP
+      scp backfill/extra.parquet "dikarya.us:$tmp"
+      ssh -t dikarya.us "set -e
+        d=/srv/inat-visualizer/data/backfill
+        sudo install -d -o inatviz -g inatviz -m 750 \$d
+        sudo install -o inatviz -g inatviz -m 644 $tmp \$d/.extra.parquet.new
+        sudo mv \$d/.extra.parquet.new \$d/extra.parquet"
+    )
+
+Nothing is published unless the transfer succeeded, the staging file is
+removed even if the copy fails or is interrupted, and a failure still exits
+nonzero. Copy from the one workstation that runs the backfill, one
+copy at a time: the last copy to finish is the snapshot the server merges.
 
 Once backfilled rows are merged, the site's iNaturalist links drop their
 license filter, so they show the same observations the graph counts.

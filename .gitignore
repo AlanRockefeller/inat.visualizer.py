@@ -3,6 +3,7 @@
 *.csv
 *.zip
 *.zip.part
+*.zip.version.json
 taxoncache.json
 duckdb.query
 *.zip.url

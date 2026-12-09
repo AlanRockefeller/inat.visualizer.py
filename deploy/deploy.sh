@@ -67,8 +67,8 @@ deploy/nginx-visualizer.conf /etc/nginx/sites-enabled/visualizer.dikarya.us.conf
 FILES
 if [ "$units_changed" -eq 1 ]; then
   sudo systemctl daemon-reload
-  # try-restart: the timer is left disabled where the disk cannot hold the
-  # rebuild (see deploy/README.md), and a deployment must not start it.
+  # try-restart: a deployment must not start a timer that was left disabled;
+  # setup.sh enables it (see deploy/README.md).
   sudo systemctl try-restart inat-visualizer-update.timer
 fi
 undo_nginx_files() {

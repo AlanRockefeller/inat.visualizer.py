@@ -1,20 +1,39 @@
 # Rebuilds observations.parquet and taxonomy.parquet from iNaturalist's DwC-A
-# exports. Triggered weekly by inat-visualizer-update.timer; run by hand with
+# exports when iNaturalist has published new ones (a HEAD request each; nothing
+# is downloaded otherwise). Triggered weekly by inat-visualizer-update.timer;
+# run by hand with
 #   sudo systemctl start inat-visualizer-update
+#   journalctl -fu inat-visualizer-update
+# The ~30 GB observation archive goes to /data, the large disk, and its CSV is
+# read straight out of the ZIP, never extracted. The run will not start, and
+# stops downloading, if /data would be left with less than 50 GiB free: /data
+# also holds the MO image archive. --no-fetch keeps this server off the
+# iNaturalist API (it merges a backfill store if one is present, but never
+# fetches), because dikarya and the label maker share its API allowance.
 # The web service notices the new files by size/mtime and clears its caches,
 # so it does not need a restart.
 [Unit]
 Description=Update iNaturalist Seasonal Visualizer database
 After=network-online.target
 Wants=network-online.target
+# Never fall back to a directory on / if /data is not mounted:
+# RequiresMountsFor waits for the mount, AssertPathIsMountPoint fails the run
+# (visibly, unlike a Condition) when /data is just a directory on /.
+RequiresMountsFor=/data/inat-visualizer
+AssertPathIsMountPoint=/data
 
 [Service]
 Type=oneshot
 User=inatviz
 Group=inatviz
 WorkingDirectory=/srv/inat-visualizer/data
+# "+" runs this one step as root, outside the sandbox below.
+ExecStartPre=+/usr/bin/install -d -o inatviz -g inatviz -m 750 /data/inat-visualizer
 ExecStart=/opt/inat-visualizer/.venv-web/bin/python /opt/inat-visualizer/update_database.py \
-    --output-dir /srv/inat-visualizer/data
+    --output-dir /srv/inat-visualizer/data \
+    --work-dir /data/inat-visualizer \
+    --min-free-gb 50 \
+    --no-fetch
 Nice=10
 IOSchedulingClass=idle
 MemoryMax=6G
@@ -22,4 +41,4 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/srv/inat-visualizer/data
+ReadWritePaths=/srv/inat-visualizer/data /data/inat-visualizer
