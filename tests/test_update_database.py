@@ -312,6 +312,23 @@ class UpdateRunTests(unittest.TestCase):
         self.assertEqual(self.run_update(), (0, ""))
         self.assertEqual(len(self.inat.downloads), 3, "the unchanged export is not fetched again")
 
+    def test_legacy_archive_note_moves_beside_a_kept_archive(self) -> None:
+        self.assertEqual(self.run_update(), (0, ""))
+        kept = self.output / update_database.OBSERVATIONS_ARCHIVE_NAME
+        kept.write_bytes(b"an archive the old updater kept")
+        state_path = self.output / update_database.STATE_NAME
+        state = json.loads(state_path.read_text())
+        state["archive_last_modified"] = "Thu, 05 Nov 2026"
+        state_path.write_text(json.dumps(state))
+        self.inat.publish(update_database.TAXONOMY_URL, "taxa.csv", TAXONOMY_ROWS, "Tue, 01 Dec 2026")
+
+        self.assertEqual(self.run_update(), (0, ""))
+        self.assertNotIn("archive_last_modified", json.loads(state_path.read_text()))
+        self.assertEqual(
+            update_database.read_json(update_database.version_path(kept)),
+            {"last_modified": "Thu, 05 Nov 2026"},
+        )
+
     def test_backfill_merge_needs_free_space_even_without_a_rebuild(self) -> None:
         self.assertEqual(self.run_update(), (0, ""))
         backfill = self.output / "backfill"

@@ -120,7 +120,17 @@ appends to `parts/`; fold those into `extra.parquet` first, then copy that file:
 
 Copy the store's `extra.parquet` to
 `/srv/inat-visualizer/data/backfill/extra.parquet`, owned by `inatviz`, and the
-next weekly run merges it.
+next weekly run merges it. Create the directory the first time, and install
+under a temporary name then rename, so an interrupted copy never replaces the
+previous snapshot with a partial one:
+
+    scp backfill/extra.parquet dikarya.us:/tmp/extra.parquet
+    ssh -t dikarya.us 'set -e
+      d=/srv/inat-visualizer/data/backfill
+      sudo install -d -o inatviz -g inatviz -m 750 "$d"
+      sudo install -o inatviz -g inatviz -m 644 /tmp/extra.parquet "$d/.extra.parquet.new"
+      sudo mv "$d/.extra.parquet.new" "$d/extra.parquet"
+      rm /tmp/extra.parquet'
 
 Once backfilled rows are merged, the site's iNaturalist links drop their
 license filter, so they show the same observations the graph counts.

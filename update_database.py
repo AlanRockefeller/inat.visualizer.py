@@ -1319,6 +1319,16 @@ def main(argv: list[str] | None = None) -> int:
                     state[key] = version
                 elif rebuilt:
                     state.pop(key, None)
+            # The old updater noted a kept archive's release only in the state;
+            # move that note beside the archive before the key goes.
+            legacy_archive = output_directory / OBSERVATIONS_ARCHIVE_NAME
+            legacy_release = state.get("archive_last_modified")
+            if (
+                isinstance(legacy_release, str)
+                and legacy_archive.exists()
+                and not version_path(legacy_archive).exists()
+            ):
+                write_json(version_path(legacy_archive), {"last_modified": legacy_release})
             for obsolete in ("gbif_last_modified", "archive_last_modified"):
                 state.pop(obsolete, None)
             save_update_state(output_directory, state)
