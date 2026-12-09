@@ -185,21 +185,29 @@ iNaturalist Darwin Core archives:
 ./update_database.py
 ```
 
-The script uses `gbif-observations-dwca.zip` from the repository directory when
-it is already present (including a file downloaded separately with `wget`). If
-it is absent, the script downloads it. It also downloads and rebuilds the
-separate iNaturalist taxonomy archive required for higher-taxon searches.
+The script keeps the archives in its work directory (`--work-dir`, by default
+the output directory, which is the repository directory). It uses a
+`gbif-observations-dwca.zip` already there when its size matches the file
+iNaturalist currently publishes, including one downloaded separately with
+`wget`; otherwise it downloads it. It also downloads and rebuilds the separate
+iNaturalist taxonomy archive required for higher-taxon searches.
 
 Close the visualizer before running the update. The observation archive is
-about 25 GB and its required CSV currently expands to more than 100 GB, so allow
-roughly 140 GB of free space. The updater extracts only the two CSV members the
-app needs; it does not retain the media or DNA extension data. New databases are
-validated before they atomically replace the installed files. Extracted CSVs
-and source archives are removed after success. Use `--keep-archives` to retain
-the ZIP files, or `--help` for paths and other options.
+about 30 GB. Its CSV would expand to more than 100 GB, but the updater reads
+the two CSVs the app needs straight out of the archives and never extracts
+them. So it needs room for the archives, up to 10 GB of DuckDB temporary files
+in the work directory, and the new Parquet files (a few GB). It will not start
+if the work directory's disk would be left with less than `--min-free-gb` free
+(default 10 GiB), and it stops downloading if free space falls below that. New
+databases are validated before they atomically replace the installed files.
+Source archives are removed after success. Use `--keep-archives` to retain the
+ZIP files, or `--help` for paths and other options.
 
-Running it again only rebuilds from the export when iNaturalist has published
-a new one (`--force` rebuilds anyway). The export only covers openly licensed
+Running it again downloads nothing unless iNaturalist has published a new
+archive. Each archive is checked with a HEAD request, and the taxonomy is
+rebuilt separately from the observations. A download that was interrupted, or
+that a failed run left behind, is resumed or reused rather than fetched again
+(`--force` rebuilds anyway). The export only covers openly licensed
 observations; `backfill_observations.py` fetches the rest from the iNaturalist
 API, and later runs of `./update_database.py` merge them in. See
 [deploy/README.md](deploy/README.md#observations-without-an-open-license).

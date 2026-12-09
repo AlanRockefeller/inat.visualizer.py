@@ -73,8 +73,9 @@ install -m 644 deploy/inat-visualizer.service deploy/inat-visualizer-update.serv
 systemctl daemon-reload
 systemctl enable inat-visualizer
 systemctl restart inat-visualizer
-# The weekly rebuild downloads a ~30 GB archive and needs far more space to
-# extract it than this server has free, so its timer stays disabled here.
+# The weekly rebuild keeps the ~30 GB archive on /data and reads the CSV from
+# the ZIP without extracting it (see inat-visualizer-update.service).
+systemctl enable --now inat-visualizer-update.timer
 for _ in $(seq 1 30); do
   curl -fsS http://127.0.0.1:8765/api/stats >/dev/null 2>&1 && break
   sleep 1
