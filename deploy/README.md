@@ -124,18 +124,22 @@ next weekly run merges it. Create the directory the first time, and install
 under a temporary name then rename, so an interrupted copy never replaces the
 previous snapshot with a partial one:
 
-    tmp=$(ssh dikarya.us mktemp /tmp/extra.parquet.XXXXXX) && {
-      scp backfill/extra.parquet "dikarya.us:$tmp" &&
+    (
+      set -e
+      tmp=$(ssh dikarya.us mktemp /tmp/extra.parquet.XXXXXX)
+      trap 'ssh dikarya.us rm -f "$tmp"' EXIT
+      trap 'exit 130' INT TERM HUP
+      scp backfill/extra.parquet "dikarya.us:$tmp"
       ssh -t dikarya.us "set -e
         d=/srv/inat-visualizer/data/backfill
         sudo install -d -o inatviz -g inatviz -m 750 \$d
         sudo install -o inatviz -g inatviz -m 644 $tmp \$d/.${tmp##*/}.new
         sudo mv \$d/.${tmp##*/}.new \$d/extra.parquet"
-      ssh dikarya.us rm -f "$tmp"
-    }
+    )
 
-Nothing is published unless the transfer succeeded, and the staging file is
-removed either way. Copy from the one workstation that runs the backfill, one
+Nothing is published unless the transfer succeeded, the staging file is
+removed even if the copy fails or is interrupted, and a failure still exits
+nonzero. Copy from the one workstation that runs the backfill, one
 copy at a time: the last copy to finish is the snapshot the server merges.
 
 Once backfilled rows are merged, the site's iNaturalist links drop their
