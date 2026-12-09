@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import duckdb
@@ -122,6 +122,8 @@ def download(
     *,
     validator: str | None = None,
     min_free_bytes: int = 0,
+    member: str | None = None,
+    on_start: Callable[[dict[str, object]], None] | None = None,
 ) -> dict[str, object] | None:
     """Download *url* with a resumable .part file, then rename it atomically.
 
@@ -132,7 +134,10 @@ def download(
     file for next time, unless that stretch fits above *min_free_bytes*.
 
     Returns the identity (Last-Modified, ETag, size) of the file a full GET
-    delivered, or None when the bytes were resumed or the server said nothing.
+    delivered, or None when the bytes were resumed. *on_start* receives that
+    identity before any byte is written, so the caller can note which release
+    a kept partial belongs to. When the response gives no length, the file is
+    installed only if it opens as a ZIP holding *member*.
     """
     part = destination.with_name(destination.name + ".part")
     existing = part.stat().st_size if part.exists() else 0
@@ -175,6 +180,8 @@ def download(
                 "etag": response.headers.get("ETag"),
                 "size": total,
             }
+            if on_start is not None:
+                on_start(identity)
 
         last_report = 0.0
         since_space_check = SPACE_CHECK_INTERVAL_BYTES  # check before the first write
@@ -211,9 +218,9 @@ def download(
             f"Download of {destination.name} ended at {human_size(downloaded)} of "
             f"{human_size(total)}. The partial download is kept and resumes next time."
         )
-    if total is None and not zipfile.is_zipfile(part):
-        # No length to check against: a ZIP whose end (its central directory)
-        # is missing was cut short.
+    if total is None and not archive_holds(part, member):
+        # No length to check against: a ZIP whose central directory is missing
+        # or damaged, or that lacks the CSV, was cut short or is not the export.
         raise UpdateError(
             f"Download of {destination.name} ended at {human_size(downloaded)} without "
             "a complete ZIP. The partial download is kept and resumes next time."
@@ -229,15 +236,16 @@ def ensure_archive(
     version: dict[str, object] | None = None,
     *,
     min_free_bytes: int = 0,
+    member: str | None = None,
 ) -> dict[str, object] | None:
     """Download an archive unless it is already here; return its release.
 
     Call prepare_archive() first: it removes copies of an older release, so an
     archive still present here is the one to build from. If iNaturalist
     replaced the file between the HEAD request and the download, the release
-    the GET delivered is recorded instead, or None if the GET did not say.
-    (A partial download is resumed only with If-Range, so it cannot be spliced
-    onto a different release whatever its note says.)
+    the GET delivered is noted instead, before any byte of it is kept, or the
+    note is removed if the GET does not say (an unnoted partial is discarded
+    next time rather than resumed).
     """
     if path.exists():
         status(f"Using existing archive {path} ({human_size(path.stat().st_size)}).")
@@ -246,22 +254,27 @@ def ensure_archive(
     if version:
         # Note the release first, so a partial download is resumed only for it.
         write_json(version_path(path), version)
-    delivered = download(
+
+    def bind(delivered: dict[str, object]) -> None:
+        nonlocal version
+        if same_release(version, delivered):
+            return
+        if delivered.get("last_modified"):
+            status(f"{path.name} changed since it was checked; noting the release being downloaded.")
+            version = delivered
+            write_json(version_path(path), version)
+        else:
+            version = None
+            version_path(path).unlink(missing_ok=True)
+
+    download(
         url,
         path,
         validator=range_validator(version) if version else None,
         min_free_bytes=min_free_bytes,
+        member=member,
+        on_start=bind,
     )
-    if delivered is not None and not same_release(version, delivered):
-        if delivered.get("last_modified"):
-            status(f"{path.name} changed since it was checked; recording the release downloaded.")
-            version = delivered
-        else:
-            version = None
-        if version:
-            write_json(version_path(path), version)
-        else:
-            version_path(path).unlink(missing_ok=True)
     return version
 
 
@@ -334,6 +347,7 @@ def prepare_archive(
     archive: Path,
     remote: dict[str, object],
     legacy: dict[str, object] | None = None,
+    member: str | None = None,
 ) -> int | None:
     """Keep only local copies of the current release; return bytes left to fetch.
 
@@ -352,7 +366,7 @@ def prepare_archive(
     if archive.exists():
         have = archive.stat().st_size
         if same_release(recorded, remote) and (
-            have == size if isinstance(size, int) else zipfile.is_zipfile(archive)
+            have == size if isinstance(size, int) else archive_holds(archive, member)
         ):
             status(f"Reusing {archive.name}, already downloaded from this release.")
             return 0
@@ -386,6 +400,17 @@ def local_archive_version(archive: Path, url: str) -> dict[str, object] | None:
         return None
     # A copy of the current release has its exact size.
     return remote if archive.stat().st_size == remote.get("size") else None
+
+
+def archive_holds(path: Path, member: str | None) -> bool:
+    """Whether *path* is a ZIP whose central directory reads and lists *member*."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            if member is not None:
+                find_member(archive, member)
+    except (OSError, zipfile.BadZipFile, UpdateError):
+        return False
+    return True
 
 
 def find_member(archive: zipfile.ZipFile, basename: str) -> zipfile.ZipInfo:
@@ -921,6 +946,7 @@ def plan_source(
     have_build: bool,
     force: bool,
     legacy_archive: dict[str, object] | None = None,
+    member: str | None = None,
 ) -> tuple[bool, dict[str, object] | None, int | None]:
     """Decide whether one database must be rebuilt from iNaturalist's archive.
 
@@ -944,7 +970,7 @@ def plan_source(
     else:
         reason = "no database yet"
     status(f"{label}: rebuilding ({reason}).")
-    return True, remote, prepare_archive(archive, remote, legacy_archive)
+    return True, remote, prepare_archive(archive, remote, legacy_archive, member)
 
 
 def free_gib(value: str) -> float:
@@ -1189,6 +1215,7 @@ def main(argv: list[str] | None = None) -> int:
                 and observation_archive == output_directory / OBSERVATIONS_ARCHIVE_NAME
                 else None
             ),
+            member="observations.csv",
         )
         rebuild_taxonomy, taxonomy_version, taxonomy_bytes = plan_source(
             "Taxonomy",
@@ -1198,6 +1225,7 @@ def main(argv: list[str] | None = None) -> int:
             built=built_version(state, "taxonomy_source"),
             have_build=(output_directory / "taxonomy.parquet").exists(),
             force=args.force,
+            member="taxa.csv",
         )
         rebuild = rebuild_observations or rebuild_taxonomy
         # Backfilled rows are merged into a full new copy of observations.parquet
@@ -1249,6 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
                     OBSERVATIONS_URL,
                     observation_version,
                     min_free_bytes=min_free_bytes,
+                    member="observations.csv",
                 )
             if rebuild_taxonomy and args.taxonomy_archive is None:
                 taxonomy_version = ensure_archive(
@@ -1256,6 +1285,7 @@ def main(argv: list[str] | None = None) -> int:
                     TAXONOMY_URL,
                     taxonomy_version,
                     min_free_bytes=min_free_bytes,
+                    member="taxa.csv",
                 )
             # The downloads are on disk now; a size HEAD did not report was not
             # budgeted beforehand, so check the build's own needs again.

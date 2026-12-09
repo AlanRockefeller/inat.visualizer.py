@@ -2,6 +2,7 @@ import contextlib
 import csv
 import io
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -219,7 +220,8 @@ class FakeInaturalist:
     def remote_version(self, url: str) -> dict[str, object]:
         return dict(self.releases[url])
 
-    def download(self, url, destination, *, validator=None, min_free_bytes=0):
+    def download(self, url, destination, *, validator=None, min_free_bytes=0,
+                 member=None, on_start=None):
         self.downloads.append(url)
         shutil.copyfile(self.files[url], destination)
         return dict(self.releases[url])
@@ -434,20 +436,54 @@ class ArchiveVersionTests(unittest.TestCase):
         self.assertIsNone(update_database.prepare_archive(self.archive, unknown))
         self.assertFalse(self.archive.exists())
 
+        write_zip(self.archive, "taxa.csv", TAXONOMY_ROWS)
+        update_database.write_json(update_database.version_path(self.archive), unknown)
+        self.assertIsNone(
+            update_database.prepare_archive(self.archive, unknown, member="observations.csv"),
+            "a ZIP without the CSV is not reused",
+        )
+        self.assertFalse(self.archive.exists())
+
         write_zip(self.archive, "observations.csv", OBSERVATION_ROWS)
-        self.assertEqual(update_database.prepare_archive(self.archive, unknown), 0)
+        update_database.write_json(update_database.version_path(self.archive), unknown)
+        self.assertEqual(
+            update_database.prepare_archive(self.archive, unknown, member="observations.csv"), 0
+        )
+
+    def fake_download(self, delivered, *, fail=False):
+        def download(url, destination, *, validator=None, min_free_bytes=0,
+                     member=None, on_start=None):
+            on_start(delivered)
+            self.part.write_bytes(b"x" * 300)
+            if fail:
+                raise update_database.UpdateError("connection reset")
+            os.replace(self.part, destination)
+            return delivered
+        return mock.patch.object(update_database, "download", download)
 
     def test_release_delivered_by_the_download_is_recorded(self) -> None:
-        with mock.patch.object(update_database, "download", return_value=dict(self.new)):
+        with self.fake_download(dict(self.new)):
             got = update_database.ensure_archive(self.archive, "https://example.org/a.zip", self.old)
         self.assertEqual(got, self.new)
         self.assertEqual(update_database.read_json(update_database.version_path(self.archive)), self.new)
 
+        self.archive.unlink()
         anonymous = {"last_modified": None, "etag": None, "size": 1200}
-        with mock.patch.object(update_database, "download", return_value=anonymous):
+        with self.fake_download(anonymous):
             got = update_database.ensure_archive(self.archive, "https://example.org/a.zip", self.old)
         self.assertIsNone(got, "the GET could not confirm which release it was")
         self.assertFalse(update_database.version_path(self.archive).exists())
+
+    def test_interrupted_download_of_a_newer_release_is_not_resumed_as_the_old_one(self) -> None:
+        # HEAD said old; the GET delivered new and was cut off.
+        with self.fake_download(dict(self.new), fail=True):
+            with self.assertRaises(update_database.UpdateError):
+                update_database.ensure_archive(self.archive, "https://example.org/a.zip", self.old)
+        self.assertTrue(self.part.exists())
+        self.assertEqual(update_database.read_json(update_database.version_path(self.archive)), self.new)
+        # The old release is published again: the partial (new bytes) must go.
+        self.assertEqual(update_database.prepare_archive(self.archive, self.old), 1000)
+        self.assertFalse(self.part.exists())
 
     def test_same_release_needs_matching_last_modified_and_known_fields(self) -> None:
         self.assertTrue(update_database.same_release(dict(self.new), self.new))
@@ -527,6 +563,30 @@ class DownloadTests(unittest.TestCase):
                 update_database.download("https://example.org/a.zip", self.destination)
         self.assertFalse(self.destination.exists())
         self.assertTrue(self.part.exists())
+
+    def corrupt_central_directory(self, path: Path) -> bytes:
+        data = bytearray(path.read_bytes())
+        at = data.rfind(b"PK\x01\x02")  # central directory file header
+        data[at:at + 4] = b"XXXX"  # bad signature; the end record still points here
+        return bytes(data)
+
+    def test_unknown_length_download_needs_a_readable_zip_with_the_csv(self) -> None:
+        source = self.directory / "source.zip"
+        write_zip(source, "observations.csv", OBSERVATION_ROWS)
+        damaged = self.corrupt_central_directory(source)
+        self.assertTrue(zipfile.is_zipfile(io.BytesIO(damaged)), "is_zipfile alone accepts it")
+        write_zip(source, "taxa.csv", TAXONOMY_ROWS)
+        wrong_member = source.read_bytes()
+        for label, body in (("corrupt central directory", damaged), ("missing member", wrong_member)):
+            with self.subTest(label):
+                self.part.unlink(missing_ok=True)
+                self.destination.unlink(missing_ok=True)
+                with self.respond(FakeResponse(200, {}, body)):
+                    with self.assertRaisesRegex(update_database.UpdateError, "without a complete ZIP"):
+                        update_database.download(
+                            "https://example.org/a.zip", self.destination, member="observations.csv"
+                        )
+                self.assertFalse(self.destination.exists())
 
     def test_full_download_reports_the_release_it_delivered(self) -> None:
         headers = {"Content-Length": "8", "Last-Modified": "Sat, 05 Dec 2026", "ETag": '"b"'}
