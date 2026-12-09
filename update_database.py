@@ -1199,6 +1199,17 @@ def main(argv: list[str] | None = None) -> int:
         output_directory.mkdir(parents=True, exist_ok=True)
         work_directory.mkdir(parents=True, exist_ok=True)
         state = load_update_state(output_directory)
+        # The old updater noted a kept archive's release only in the state.
+        # Move that note beside the archive now, before a download can replace
+        # the file, so the note never describes a newer archive.
+        legacy_archive = output_directory / OBSERVATIONS_ARCHIVE_NAME
+        legacy_release = state.get("archive_last_modified")
+        if (
+            isinstance(legacy_release, str)
+            and legacy_archive.exists()
+            and not version_path(legacy_archive).exists()
+        ):
+            write_json(version_path(legacy_archive), {"last_modified": legacy_release})
         # 1. Rebuild only what iNaturalist has republished (or was given).
         rebuild_observations, observation_version, observation_bytes = plan_source(
             "GBIF export",
@@ -1319,16 +1330,6 @@ def main(argv: list[str] | None = None) -> int:
                     state[key] = version
                 elif rebuilt:
                     state.pop(key, None)
-            # The old updater noted a kept archive's release only in the state;
-            # move that note beside the archive before the key goes.
-            legacy_archive = output_directory / OBSERVATIONS_ARCHIVE_NAME
-            legacy_release = state.get("archive_last_modified")
-            if (
-                isinstance(legacy_release, str)
-                and legacy_archive.exists()
-                and not version_path(legacy_archive).exists()
-            ):
-                write_json(version_path(legacy_archive), {"last_modified": legacy_release})
             for obsolete in ("gbif_last_modified", "archive_last_modified"):
                 state.pop(obsolete, None)
             save_update_state(output_directory, state)

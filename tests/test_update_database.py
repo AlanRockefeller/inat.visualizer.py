@@ -329,6 +329,39 @@ class UpdateRunTests(unittest.TestCase):
             {"last_modified": "Thu, 05 Nov 2026"},
         )
 
+    def test_legacy_note_is_not_given_to_a_replacement_archive(self) -> None:
+        # The old layout: archive kept in the output directory, its release
+        # (5 Nov) only in the state. iNaturalist now publishes 12 Nov, and the
+        # GET that fetches it carries no Last-Modified.
+        self.output.mkdir()
+        kept = self.output / update_database.OBSERVATIONS_ARCHIVE_NAME
+        kept.write_bytes(b"an archive the old updater kept")
+        (self.output / update_database.STATE_NAME).write_text(
+            json.dumps({"archive_last_modified": "Thu, 05 Nov 2026"})
+        )
+
+        def anonymous(url, destination, *, on_start=None, **options):
+            delivered = {
+                **self.inat.remote_version(url), "last_modified": None, "etag": None
+            }
+            on_start(delivered)
+            self.inat.download(url, destination, **options)
+            return delivered
+
+        errors = io.StringIO()
+        with mock.patch.object(update_database, "download", anonymous), \
+                contextlib.redirect_stderr(errors):
+            code = update_database.main(
+                ["--output-dir", str(self.output), "--keep-archives"]
+            )
+        self.assertEqual((code, errors.getvalue()), (0, ""))
+        self.assertEqual(len(self.inat.downloads), 2, "the old archive was replaced")
+        self.assertNotEqual(
+            update_database.read_json(update_database.version_path(kept)),
+            {"last_modified": "Thu, 05 Nov 2026"},
+            "the new download must not be labelled with the old release",
+        )
+
     def test_backfill_merge_needs_free_space_even_without_a_rebuild(self) -> None:
         self.assertEqual(self.run_update(), (0, ""))
         backfill = self.output / "backfill"
