@@ -61,6 +61,23 @@
         <option value="weekly" selected>Week</option>
         <option value="monthly">Month</option>
       </select>
+      <div class="row">
+        <div>
+          <label for="compare">Compare</label>
+          <select id="compare">
+            <option value="organisms" selected>Organisms</option>
+            <option value="years">Years</option>
+          </select>
+        </div>
+        <div>
+          <label for="scale">Show</label>
+          <select id="scale">
+            <option value="count" selected>Observations</option>
+            <option value="percent">% of each series</option>
+          </select>
+        </div>
+      </div>
+      <p class="hint" id="compare-hint" hidden>One line per year (the latest six in the date range), for one organism. In %, a partial year is a share of its partial total, so it can peak higher.</p>
     </fieldset>
 
     <fieldset data-show="abundance" hidden>
@@ -128,7 +145,7 @@
       <ul class="series-legend" id="series-legend" hidden></ul>
       <p class="inat-link" id="inat-link-row" hidden>
         <a id="inat-link" target="_blank" rel="noopener">iNaturalist observations included in this graph</a>
-        <span class="hint">Click a bar to see its observations.</span>
+        <span class="hint" id="click-hint">Click a bar to see its observations.</span>
       </p>
       <div class="chart-wrap"><canvas id="chart" role="img" aria-label="Observations by time of year"></canvas></div>
     </section>
