@@ -737,7 +737,7 @@ function renderChart() {
         pointRadius: view === "monthly" ? 3 : 0,
         pointHoverRadius: 5,
         pointHitRadius: 8,
-        tension: 0.25,
+        cubicInterpolationMode: "monotone", // smooth without dipping below zero
         order: -i, // the newest year draws on top
       } : {
         label: series.label || "All organisms",
@@ -1107,7 +1107,18 @@ function downloadPng() {
     });
     legendRows.push(row);
   }
-  const titleHeight = 48 + legendRows.length * 20;
+  // The summary (with the data-freshness note) and the source credit, wrapped
+  // to the image width.
+  const summaryLines = [];
+  let line = "";
+  for (const word of `${$("chart-summary").textContent} Source: iNaturalist via visualizer.dikarya.us`.split(" ")) {
+    const next = line ? `${line} ${word}` : word;
+    if (line && ctx0.measureText(next).width > source.width) { summaryLines.push(line); line = word; }
+    else line = next;
+  }
+  summaryLines.push(line);
+  const legendTop = 42 + (summaryLines.length - 1) * 17;
+  const titleHeight = legendTop + 6 + legendRows.length * 20;
   const out = document.createElement("canvas");
   out.width = source.width + pad * 2 * scale;
   out.height = source.height + (titleHeight + pad) * scale;
@@ -1119,10 +1130,9 @@ function downloadPng() {
   ctx.fillText($("chart-title").textContent, pad * scale, 24 * scale);
   ctx.fillStyle = cssVar("--text-2");
   ctx.font = `${12 * scale}px ${font}`;
-  ctx.fillText(`${$("chart-summary").textContent} Source: iNaturalist via visualizer.dikarya.us`,
-    pad * scale, 42 * scale);
+  summaryLines.forEach((text, i) => ctx.fillText(text, pad * scale, (42 + i * 17) * scale));
   legendRows.forEach((row, r) => {
-    const y = (62 + r * 20) * scale;
+    const y = (legendTop + 20 + r * 20) * scale;
     row.forEach((item) => {
       const x = pad * scale + item.x;
       ctx.fillStyle = item.color;
@@ -1284,6 +1294,11 @@ function graphSelectedCell() {
   const cell = state.selectedCell;
   if (!cell) return;
   setMode("seasonal");
+  // The map can combine several organisms; a years graph takes only one.
+  if (state.organisms.length > 1 && $("compare").value === "years") {
+    $("compare").value = "organisms";
+    updateOrganismHint();
+  }
   clearRegion();
   setCenter(cell.cell_lat + cell.cell_deg / 2, cell.cell_lon + cell.cell_deg / 2);
   setRadius(cell.radius_km);
