@@ -55,6 +55,7 @@ const state = {
   placeRelease: null, // ends that wait early when the pick is cancelled
   allLicenses: false, // the database includes backfilled (non-export) licenses
   newestDate: null, // newest observation date in the database (api/stats)
+  statsReady: null, // loadStats() promise; never rejects
   lastRadius: 10, // restored when leaving region mode without a typed radius
   seasonal: null, // last /api/seasonal response + its request
   abundance: null, // last /api/abundance response + its request
@@ -734,7 +735,8 @@ function renderChart() {
         borderColor: seriesColor(i),
         backgroundColor: seriesColor(i),
         borderWidth: i === 0 ? 2.5 : 1.75,
-        pointRadius: view === "monthly" ? 3 : 0,
+        // A lone point (a range inside one bin) has no line, so mark it.
+        pointRadius: view === "monthly" || values[i].filter((v) => v !== null).length === 1 ? 3 : 0,
         pointHoverRadius: 5,
         pointHitRadius: 8,
         cubicInterpolationMode: "monotone", // smooth without dipping below zero
@@ -896,8 +898,9 @@ function addDays(isoDate, days) {
 
 const shortDate = (isoDate) => formatMonthDay([Number(isoDate.slice(5, 7)), Number(isoDate.slice(8, 10))]);
 
-// The bin of the year (in the given view) that a date falls in; weeks are ISO
-// weeks, as the server bins them.
+// The bin of the year (in the given view) that a date falls in, as the server
+// bins it: ISO weeks, with the year-boundary weeks kept by month
+// (inat_core.calendar_aligned_week_numbers).
 function binIndex(view, isoDate) {
   const date = new Date(`${isoDate}T00:00:00Z`);
   if (view === "monthly") return date.getUTCMonth();
@@ -907,7 +910,10 @@ function binIndex(view, isoDate) {
   const thursday = new Date(date);
   thursday.setUTCDate(date.getUTCDate() + 3 - ((date.getUTCDay() + 6) % 7));
   const week1 = new Date(Date.UTC(thursday.getUTCFullYear(), 0, 4));
-  return Math.round((thursday - week1) / 6048e5 + ((week1.getUTCDay() + 6) % 7) / 7);
+  const week = Math.round((thursday - week1) / 6048e5 + ((week1.getUTCDay() + 6) % 7) / 7) + 1;
+  if (date.getUTCMonth() === 0 && week >= 52) return 0;
+  if (date.getUTCMonth() === 11 && (week === 1 || week === 53)) return 51;
+  return week - 1;
 }
 
 // A year series drawn only over the part of its year it covers, so a year
@@ -916,12 +922,8 @@ function maskOutsideYear(series, view, values) {
   if (!series.dateFrom) return values;
   const year = series.dateFrom.slice(0, 4);
   const end = series.dataTo || series.dateTo;
-  // Early January can fall in the last ISO week of the year before, and late
-  // December in week 1 of the next: those are edges of the year, not wraps.
-  let lo = binIndex(view, series.dateFrom);
-  if (series.dateFrom.slice(5, 7) === "01" && lo > 40) lo = 0;
-  let hi = end >= `${year}-12-31` ? values.length - 1 : binIndex(view, end);
-  if (end.slice(5, 7) === "12" && hi < 10) hi = values.length - 1;
+  const lo = binIndex(view, series.dateFrom);
+  const hi = end >= `${year}-12-31` ? values.length - 1 : binIndex(view, end);
   return values.map((v, i) => (i < lo || i > hi ? null : v));
 }
 
@@ -960,6 +962,7 @@ function freshnessNote(request) {
 }
 
 async function runSeasonal(signal) {
+  await state.statsReady; // year labels and masks need the newest date
   await settlePlace();
   const organisms = await resolveOrganisms(signal);
   const exclude = await resolveTaxon("exclude", signal);
@@ -1559,7 +1562,8 @@ $("radius").value = DEFAULTS.radius;
 updateSelectionOverlay();
 
 const permalink = readUrl();
-Promise.all([loadStats(), permalink.ready]).then(([, placeReady]) => {
+state.statsReady = loadStats();
+Promise.all([state.statsReady, permalink.ready]).then(([, placeReady]) => {
   // A permalink's own date range wins over the newest-date default, but not
   // over an edit the user made while the stats were loading.
   const p = new URLSearchParams(location.search);
