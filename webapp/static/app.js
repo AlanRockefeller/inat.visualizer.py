@@ -54,6 +54,7 @@ const state = {
   placeLoading: null, // promise for the place being picked, awaited by Graph
   placeRelease: null, // ends that wait early when the pick is cancelled
   allLicenses: false, // the database includes backfilled (non-export) licenses
+  newestDate: null, // newest observation date in the database (api/stats)
   lastRadius: 10, // restored when leaving region mode without a typed radius
   seasonal: null, // last /api/seasonal response + its request
   abundance: null, // last /api/abundance response + its request
@@ -519,8 +520,11 @@ $("map-toggle").addEventListener("click", () => setMapVisible($("map").hidden));
 
 function updateOrganismHint() {
   const n = state.organisms.length;
+  const byYear = $("compare").value === "years";
+  $("compare-hint").hidden = !byYear;
   $("organism-hint").textContent = state.mode === "seasonal"
-    ? (n ? `Add up to ${MAX_SERIES} to compare them on one graph.`
+    ? (byYear ? "Comparing years: choose one organism, or none for all organisms."
+      : n ? `Add up to ${MAX_SERIES} to compare them on one graph.`
       : `Leave empty for all organisms, or add up to ${MAX_SERIES} to compare.`)
     : (n > 1 ? "The abundance map combines the organisms above."
       : "Required for the abundance map.");
@@ -702,6 +706,18 @@ function renderChart() {
   const gridColor = cssVar("--grid");
   const bodyFont = getComputedStyle(document.body).fontFamily;
   const narrowBars = view === "daily" || (multiple && view === "weekly");
+  // "% of each series" puts series of very different sizes (a rare and a
+  // common organism, or an early and a recent year) on the same footing.
+  const percent = $("scale").value === "percent";
+  const values = results.map((r) => {
+    const bins = r.bins[view];
+    const sum = bins.reduce((a, b) => a + b, 0);
+    return percent ? bins.map((v) => (sum ? (v * 100) / sum : 0)) : bins;
+  }).map((v, i) => (request.byYear ? maskOutsideYear(request.series[i], view, v) : v));
+  const valueText = (i, index) => {
+    const count = fmt(results[i].bins[view][index]);
+    return percent ? `${values[i][index].toFixed(1)}% (${count})` : count;
+  };
 
   if (chart) chart.destroy();
   chart = new Chart($("chart"), {
@@ -709,9 +725,23 @@ function renderChart() {
     plugins: [barGlow],
     data: {
       labels: ticks,
-      datasets: request.series.map((series, i) => ({
+      // Years compare as lines: six bars a week are hard to follow, and a
+      // year's line shows its season's shape against the others at a glance.
+      datasets: request.series.map((series, i) => (request.byYear ? {
+        type: "line",
+        label: series.label,
+        data: values[i],
+        borderColor: seriesColor(i),
+        backgroundColor: seriesColor(i),
+        borderWidth: i === 0 ? 2.5 : 1.75,
+        pointRadius: view === "monthly" ? 3 : 0,
+        pointHoverRadius: 5,
+        pointHitRadius: 8,
+        tension: 0.25,
+        order: -i, // the newest year draws on top
+      } : {
         label: series.label || "All organisms",
-        data: results[i].bins[view],
+        data: values[i],
         // A single series keeps the theme's bar colors (the desktop blue).
         backgroundColor: multiple ? seriesColor(i) : cssVar("--bar"),
         hoverBackgroundColor: multiple ? seriesColor(i) : cssVar("--bar-hover"),
@@ -746,7 +776,8 @@ function renderChart() {
           callbacks: {
             title: (items) => tooltip[items[0].dataIndex],
             label: (item) => multiple
-              ? `${item.dataset.label}: ${fmt(item.raw)}` : `${fmt(item.raw)} observations`,
+              ? `${item.dataset.label}: ${valueText(item.datasetIndex, item.dataIndex)}`
+              : `${valueText(item.datasetIndex, item.dataIndex)} observations`,
             footer: () => "Click to open on iNaturalist",
           },
         },
@@ -771,8 +802,10 @@ function renderChart() {
           beginAtZero: true,
           grid: { color: gridColor },
           border: { display: false },
-          ticks: { color: inkColor, font: { family: bodyFont }, precision: 0 },
-          title: { display: true, text: "Observations", color: inkColor },
+          ticks: percent
+            ? { color: inkColor, font: { family: bodyFont }, callback: (v) => `${v}%` }
+            : { color: inkColor, font: { family: bodyFont }, precision: 0 },
+          title: { display: true, text: percent ? "% of each series" : "Observations", color: inkColor },
         },
       },
     },
@@ -798,6 +831,10 @@ function areaLabel(area) {
 }
 
 function seasonalTitle(request) {
+  if (request.byYear) {
+    const minus = request.excludeLabel ? `, excluding ${request.excludeLabel}` : "";
+    return `${request.organismLabel || "All organisms"}${minus} ${areaLabel(request.area)}, by year`;
+  }
   const labels = request.series.map((s) => s.label || "All organisms");
   const who = labels.length > 2 ? `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`
     : labels.join(" and ");
@@ -806,14 +843,15 @@ function seasonalTitle(request) {
 }
 
 // One request per series; `taxonIds` empty means all organisms.
-async function fetchSeasonal(request, taxonIds, { format = "json", signal } = {}) {
+async function fetchSeasonal(request, taxonIds,
+  { format = "json", signal, dateFrom = request.dateFrom, dateTo = request.dateTo } = {}) {
   const { area } = request;
   if (area.placeId) {
     const response = await fetch("api/seasonal/region", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        region: area.geometry, date_from: request.dateFrom, date_to: request.dateTo,
+        region: area.geometry, date_from: dateFrom, date_to: dateTo,
         taxon_id: taxonIds, exclude_taxon_id: request.excludeId ? [request.excludeId] : [],
         format,
       }),
@@ -823,7 +861,7 @@ async function fetchSeasonal(request, taxonIds, { format = "json", signal } = {}
   }
   const params = new URLSearchParams({
     lat: area.lat, lon: area.lon, radius: area.radius,
-    date_from: request.dateFrom, date_to: request.dateTo, format,
+    date_from: dateFrom, date_to: dateTo, format,
   });
   taxonIds.forEach((id) => params.append("taxon_id", id));
   if (request.excludeId) params.append("exclude_taxon_id", request.excludeId);
@@ -850,6 +888,77 @@ async function settlePlace() {
   }
 }
 
+function addDays(isoDate, days) {
+  const date = new Date(`${isoDate}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+const shortDate = (isoDate) => formatMonthDay([Number(isoDate.slice(5, 7)), Number(isoDate.slice(8, 10))]);
+
+// The bin of the year (in the given view) that a date falls in; weeks are ISO
+// weeks, as the server bins them.
+function binIndex(view, isoDate) {
+  const date = new Date(`${isoDate}T00:00:00Z`);
+  if (view === "monthly") return date.getUTCMonth();
+  if (view === "daily") {
+    return Math.round((Date.UTC(LEAP_YEAR, date.getUTCMonth(), date.getUTCDate()) - Date.UTC(LEAP_YEAR, 0, 1)) / 864e5);
+  }
+  const thursday = new Date(date);
+  thursday.setUTCDate(date.getUTCDate() + 3 - ((date.getUTCDay() + 6) % 7));
+  const week1 = new Date(Date.UTC(thursday.getUTCFullYear(), 0, 4));
+  return Math.round((thursday - week1) / 6048e5 + ((week1.getUTCDay() + 6) % 7) / 7);
+}
+
+// A year series drawn only over the part of its year it covers, so a year
+// still in progress (or cut by the date range) does not end in a run of zeros.
+function maskOutsideYear(series, view, values) {
+  if (!series.dateFrom) return values;
+  const year = series.dateFrom.slice(0, 4);
+  const end = series.dataTo || series.dateTo;
+  // Early January can fall in the last ISO week of the year before, and late
+  // December in week 1 of the next: those are edges of the year, not wraps.
+  let lo = binIndex(view, series.dateFrom);
+  if (series.dateFrom.slice(5, 7) === "01" && lo > 40) lo = 0;
+  let hi = end >= `${year}-12-31` ? values.length - 1 : binIndex(view, end);
+  if (end.slice(5, 7) === "12" && hi < 10) hi = values.length - 1;
+  return values.map((v, i) => (i < lo || i > hi ? null : v));
+}
+
+// One series per calendar year in the date range, newest first (so the newest
+// gets the first color), at most MAX_SERIES. A year cut short by the range or
+// by the end of the data says so in its label.
+function yearSeries(organism, dateFrom, dateTo) {
+  const first = Number(dateFrom.slice(0, 4));
+  const last = Number(dateTo.slice(0, 4));
+  const series = [];
+  for (let year = last; year >= first && series.length < MAX_SERIES; year--) {
+    const from = year === first ? dateFrom : `${year}-01-01`;
+    const to = year === last ? dateTo : `${year}-12-31`;
+    const shownTo = state.newestDate && state.newestDate < to ? state.newestDate : to;
+    const parts = [];
+    if (from !== `${year}-01-01`) parts.push(`from ${shortDate(from)}`);
+    if (shownTo < `${year}-12-31` && shownTo >= from) parts.push(`to ${shortDate(shownTo)}`);
+    series.push({
+      taxonId: organism?.id ?? null,
+      label: parts.length ? `${year} (${parts.join(" ")})` : String(year),
+      dateFrom: from,
+      dateTo: to,
+      dataTo: shownTo, // past this there is no data yet, rather than no observations
+    });
+  }
+  return series;
+}
+
+// Observations reach research grade (and the export) weeks after they are
+// made, so the last weeks before the newest date are always undercounted.
+const RECENT_DAYS = 60;
+function freshnessNote(request) {
+  if (!state.newestDate || request.dateTo < addDays(state.newestDate, -RECENT_DAYS)) return "";
+  return ` Data through ${state.newestDate}; the last few weeks are still filling in` +
+    " as observations get identified.";
+}
+
 async function runSeasonal(signal) {
   await settlePlace();
   const organisms = await resolveOrganisms(signal);
@@ -859,19 +968,29 @@ async function runSeasonal(signal) {
     ? { placeId: state.place.id, placeName: state.place.name, geometry: state.place.geometry,
         lat: state.place.lat, lon: state.place.lon }
     : { lat: Number($("lat").value), lon: Number($("lon").value), radius: Number($("radius").value) };
+  const dateFrom = $("date-from").value;
+  const dateTo = $("date-to").value;
+  const byYear = $("compare").value === "years";
+  if (byYear && organisms.length > 1) {
+    throw new Error("Comparing years works with one organism. Remove the others, or compare organisms.");
+  }
+  if (dateFrom > dateTo) throw new Error("The From date is after the To date.");
   const request = {
     area,
-    dateFrom: $("date-from").value,
-    dateTo: $("date-to").value,
-    series: organisms.length ? organisms.map((t) => ({ taxonId: t.id, label: t.label }))
-      : [{ taxonId: null, label: null }],
+    dateFrom,
+    dateTo,
+    byYear,
+    organismLabel: organisms[0]?.label ?? null,
+    series: byYear ? yearSeries(organisms[0], dateFrom, dateTo)
+      : organisms.length ? organisms.map((t) => ({ taxonId: t.id, label: t.label }))
+        : [{ taxonId: null, label: null }],
     excludeId: exclude?.id,
     excludeLabel: exclude?.label,
   };
   setStatus("Counting observations…", "busy");
   const started = performance.now();
   const results = await Promise.all(request.series.map((series) =>
-    fetchSeasonal(request, series.taxonId ? [series.taxonId] : [], { signal })));
+    fetchSeasonal(request, series.taxonId ? [series.taxonId] : [], { signal, ...seriesDates(request, [series]) })));
   state.seasonal = { request, results };
   $("chart-title").textContent = seasonalTitle(request);
   const total = results.reduce((sum, r) => sum + r.total, 0);
@@ -883,12 +1002,14 @@ async function runSeasonal(signal) {
   // Series can overlap (a genus and one of its species), so with several the
   // figure is a sum of per-organism counts, not a count of distinct observations.
   const counted = results.length > 1
-    ? `${fmt(total)} observations summed over ${results.length} organisms`
+    ? `${fmt(total)} observations summed over ${results.length} ${byYear ? "years" : "organisms"}`
     : `${fmt(total)} observations`;
-  $("chart-summary").textContent = `${counted}${span}${taxa}.`;
+  $("chart-summary").textContent = `${counted}${span}${taxa}.${freshnessNote(request)}`;
   $("download-png").disabled = total === 0;
   $("download-csv").disabled = total === 0;
   renderLegend();
+  $("click-hint").textContent = byYear ? "Click a line to see its observations."
+    : "Click a bar to see its observations.";
   renderChart();
   // Only while still on the seasonal view: the mode can change mid-search, and
   // an empty result keeps the map out so the area can be adjusted.
@@ -901,10 +1022,20 @@ async function runSeasonal(signal) {
 
 // Observations on inaturalist.org matching a search, optionally narrowed to
 // some series and to one bar's day, week or month of the year.
+// The dates some series cover: a year series its own year, several year
+// series the span of those years, and otherwise the request's range.
+function seriesDates(request, series) {
+  const froms = series.map((s) => s.dateFrom).filter(Boolean).sort();
+  const tos = series.map((s) => s.dateTo).filter(Boolean).sort();
+  return froms.length ? { dateFrom: froms[0], dateTo: tos.at(-1) }
+    : { dateFrom: request.dateFrom, dateTo: request.dateTo };
+}
+
 function inatUrl(request, series, bin) {
   const filter = state.allLicenses ? INAT_ALL_LICENSES_FILTER : INAT_EXPORT_FILTER;
-  const p = new URLSearchParams({ ...filter, d1: request.dateFrom, d2: request.dateTo });
-  const ids = series.map((s) => s.taxonId).filter(Boolean);
+  const { dateFrom, dateTo } = seriesDates(request, series);
+  const p = new URLSearchParams({ ...filter, d1: dateFrom, d2: dateTo });
+  const ids = [...new Set(series.map((s) => s.taxonId).filter(Boolean))];
   if (ids.length) p.set("taxon_ids", ids.join(","));
   if (request.excludeId) p.set("without_taxon_id", request.excludeId);
   const { area } = request;
@@ -1009,8 +1140,9 @@ async function downloadCsv() {
   setStatus("Preparing CSV…", "busy");
   try {
     const { request } = state.seasonal;
-    const ids = request.series.map((series) => series.taxonId).filter(Boolean);
-    downloadBlob(await fetchSeasonal(request, ids, { format: "csv" }), "inat-observations.csv");
+    const ids = [...new Set(request.series.map((series) => series.taxonId).filter(Boolean))];
+    downloadBlob(await fetchSeasonal(request, ids, { format: "csv", ...seriesDates(request, request.series) }),
+      "inat-observations.csv");
     setStatus("CSV downloaded.");
   } catch (error) {
     setStatus(error.message, "error");
@@ -1261,7 +1393,9 @@ function writeUrl() {
   const p = new URLSearchParams({ mode: state.mode });
   // Repeated organism/organism_name pairs, in series order.
   const organisms = state.mode === "seasonal"
-    ? request.series.filter((s) => s.taxonId).map((s) => [s.taxonId, s.label])
+    ? (request.byYear
+      ? request.series.slice(0, 1).filter((s) => s.taxonId).map((s) => [s.taxonId, request.organismLabel])
+      : request.series.filter((s) => s.taxonId).map((s) => [s.taxonId, s.label]))
     : request.taxonIds.map((id, i) => [id, request.organismLabels[i]]);
   for (const [id, label] of organisms) {
     p.append("organism", id);
@@ -1284,6 +1418,8 @@ function writeUrl() {
       p.set("radius", area.radius);
     }
     p.set("view", $("view").value);
+    if (request.byYear) p.set("compare", "years");
+    if ($("scale").value === "percent") p.set("scale", "percent");
   } else {
     p.set("season", `${request.seasonStart}_${request.seasonEnd}`);
     p.set("cell", request.cellDeg);
@@ -1312,6 +1448,9 @@ function readUrl() {
   if (p.has("lat") && p.has("lon") && Number.isFinite(lat) && Number.isFinite(lon)) setCenter(lat, lon);
   if (p.get("radius")) setRadius(Number(p.get("radius")));
   if (["daily", "weekly", "monthly"].includes(p.get("view"))) $("view").value = p.get("view");
+  $("compare").value = p.get("compare") === "years" ? "years" : "organisms";
+  $("scale").value = p.get("scale") === "percent" ? "percent" : "count";
+  updateOrganismHint();
   const season = /^(\d\d)-(\d\d)_(\d\d)-(\d\d)$/.exec(p.get("season") || "");
   if (season) setSeasonRange([+season[1], +season[2]], [+season[3], +season[4]]);
   if (["0.25", "0.5", "1", "2"].includes(p.get("cell"))) $("cell-deg").value = p.get("cell");
@@ -1361,6 +1500,8 @@ $("search-form").addEventListener("submit", async (event) => {
 
 $("cancel").addEventListener("click", () => state.controller?.abort());
 $("view").addEventListener("change", () => { renderChart(); if (state.seasonal) writeUrl(); });
+$("scale").addEventListener("change", () => { renderChart(); if (state.seasonal) writeUrl(); });
+$("compare").addEventListener("change", updateOrganismHint);
 $("download-png").addEventListener("click", downloadPng);
 $("download-csv").addEventListener("click", downloadCsv);
 
@@ -1378,6 +1519,7 @@ async function loadStats() {
   try {
     const stats = await fetchJson("api/stats");
     state.allLicenses = Boolean(stats.all_licenses);
+    state.newestDate = stats.newest_date || null;
     const newest = stats.newest_date ? ` · newest ${stats.newest_date}` : "";
     $("stats").textContent = `${fmt(stats.total_observations)} observations${newest} · updated ${stats.updated} · v${stats.version}`;
     // Default "To" to the newest observation unless the user already changed it.
